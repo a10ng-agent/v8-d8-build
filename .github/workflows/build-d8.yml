@@ -1,0 +1,89 @@
+name: Build d8 (dcheck)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-d8-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-d8:
+    name: Build d8 (linux-x64, dcheck)
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      DEPOT_TOOLS_UPDATE: "1"
+    steps:
+      - name: Free disk space
+        run: |
+          df -h
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          sudo docker image prune --all --force || true
+          df -h
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git curl python3 python3-pip lsb-release file xz-utils pkg-config
+
+      - name: Clone depot_tools
+        run: |
+          git clone --depth 1 https://chromium.googlesource.com/chromium/tools/depot_tools.git "$HOME/depot_tools"
+          echo "$HOME/depot_tools" >> "$GITHUB_PATH"
+
+      - name: Fetch V8
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/v8-build"
+          cd "$GITHUB_WORKSPACE/v8-build"
+          fetch --no-history v8
+          cd v8
+          echo "V8 revision: $(git rev-parse HEAD)"
+
+      - name: Install V8 build dependencies
+        working-directory: v8-build/v8
+        run: |
+          if [ -x ./build/install-build-deps.sh ]; then
+            sudo ./build/install-build-deps.sh --no-prompt --no-arm --no-chromeos-fonts || sudo ./build/install-build-deps.sh --no-prompt
+          fi
+
+      - name: Configure (gn gen, dcheck_always_on)
+        working-directory: v8-build/v8
+        run: |
+          gn gen out/dcheck --args='is_debug=false dcheck_always_on=true is_component_build=false target_cpu="x64" v8_target_cpu="x64" v8_use_external_startup_data=false symbol_level=0 use_lld=true treat_warnings_as_errors=false'
+          gn args out/dcheck --list --short | grep -E '^(dcheck_always_on|is_debug) ' || true
+
+      - name: Build d8 (autoninja)
+        working-directory: v8-build/v8
+        run: autoninja -C out/dcheck d8
+
+      - name: Smoke test d8
+        working-directory: v8-build/v8
+        run: |
+          ls -lh out/dcheck/d8
+          ./out/dcheck/d8 -e 'print("d8 smoke ok: " + (1 + 1));'
+          echo 'print("hello from d8");' | ./out/dcheck/d8
+
+      - name: Package artifact
+        run: |
+          mkdir -p dist
+          cp v8-build/v8/out/dcheck/d8 dist/
+          for f in snapshot_blob.bin icudtl.dat; do
+            if [ -f "v8-build/v8/out/dcheck/$f" ]; then
+              cp "v8-build/v8/out/dcheck/$f" dist/
+            fi
+          done
+          cd dist
+          sha256sum d8 > d8.sha256
+          ls -lh
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: d8-dcheck-linux-x64
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
